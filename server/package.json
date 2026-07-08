@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@meridian/shared": "*",
     "express": "^5.1.0"
   },
   "devDependencies": {
