@@ -16,6 +16,7 @@ const envSchema = z.object({
   APP_USER_AGENT: z.string().min(1).default("meridian/0.1 (yabeyev@unitedrisk.global)"),
   CACHE_TTL_WEATHER_H: z.coerce.number().positive().default(4),
   CACHE_TTL_GEOCODE_D: z.coerce.number().positive().default(30),
+  CACHE_TTL_POIS_D: z.coerce.number().positive().default(7),
   HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 });
 
@@ -33,7 +34,7 @@ export type Config = {
   openMeteoArchiveBase: string;
   climatologyYears: number;
   userAgent: string;
-  cacheTtl: { weatherHours: number; geocodeDays: number };
+  cacheTtl: { weatherHours: number; geocodeDays: number; poisDays: number };
   httpTimeoutMs: number;
 };
 
@@ -60,7 +61,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     openMeteoArchiveBase: e.OPEN_METEO_ARCHIVE_BASE,
     climatologyYears: e.CLIMATOLOGY_YEARS,
     userAgent: e.APP_USER_AGENT,
-    cacheTtl: { weatherHours: e.CACHE_TTL_WEATHER_H, geocodeDays: e.CACHE_TTL_GEOCODE_D },
+    cacheTtl: {
+      weatherHours: e.CACHE_TTL_WEATHER_H,
+      geocodeDays: e.CACHE_TTL_GEOCODE_D,
+      poisDays: e.CACHE_TTL_POIS_D,
+    },
     httpTimeoutMs: e.HTTP_TIMEOUT_MS,
   };
 }

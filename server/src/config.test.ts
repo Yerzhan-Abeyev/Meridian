@@ -11,6 +11,7 @@ describe("loadConfig", () => {
     expect(c.ollamaModel).toBe("qwen2.5:7b-instruct");
     expect(c.cacheTtl.weatherHours).toBe(4);
     expect(c.cacheTtl.geocodeDays).toBe(30);
+    expect(c.cacheTtl.poisDays).toBe(7);
     expect(c.httpTimeoutMs).toBe(10_000);
     expect(c.openMeteoForecastBase).toBe("https://api.open-meteo.com");
     expect(c.openMeteoArchiveBase).toBe("https://archive-api.open-meteo.com");
@@ -23,6 +24,7 @@ describe("loadConfig", () => {
       NODE_ENV: "production",
       CACHE_TTL_WEATHER_H: "12",
       CACHE_TTL_GEOCODE_D: "10",
+      CACHE_TTL_POIS_D: "2",
       CLIMATOLOGY_YEARS: "3",
       HTTP_TIMEOUT_MS: "500",
     });
@@ -30,6 +32,7 @@ describe("loadConfig", () => {
     expect(c.nodeEnv).toBe("production");
     expect(c.cacheTtl.weatherHours).toBe(12);
     expect(c.cacheTtl.geocodeDays).toBe(10);
+    expect(c.cacheTtl.poisDays).toBe(2);
     expect(c.climatologyYears).toBe(3);
     expect(c.httpTimeoutMs).toBe(500);
   });
