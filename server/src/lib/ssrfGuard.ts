@@ -49,9 +49,16 @@ export async function assertUrlAllowed(rawUrl: string): Promise<URL> {
   const ollamaHost = new URL(config.ollamaBaseUrl).host;
   if (url.host === ollamaHost) return url;
 
+  // WHATWG URL keeps IPv6 hosts bracketed (`[::1]`), which net.isIP does not
+  // recognize — strip the brackets so an IPv6 literal is treated as a literal
+  // (blocked directly) instead of being DNS-resolved (which throws a raw
+  // getaddrinfo error rather than our ApiError, and differs across platforms).
   const host = url.hostname;
+  const literalHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const literals =
-    net.isIP(host) !== 0 ? [host] : (await dns.lookup(host, { all: true })).map((r) => r.address);
+    net.isIP(literalHost) !== 0
+      ? [literalHost]
+      : (await dns.lookup(literalHost, { all: true })).map((r) => r.address);
 
   for (const ip of literals) {
     if (ipIsPrivate(ip)) {
