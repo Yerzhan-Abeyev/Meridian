@@ -10,6 +10,9 @@ const envSchema = z.object({
   OVERPASS_BASE: z.url().default("https://overpass-api.de/api/interpreter"),
   OSRM_BASE: z.url().default("https://router.project-osrm.org"),
   WIKI_BASE: z.url().default("https://en.wikipedia.org"),
+  OPEN_METEO_FORECAST_BASE: z.url().default("https://api.open-meteo.com"),
+  OPEN_METEO_ARCHIVE_BASE: z.url().default("https://archive-api.open-meteo.com"),
+  CLIMATOLOGY_YEARS: z.coerce.number().int().min(1).max(30).default(10),
   APP_USER_AGENT: z.string().min(1).default("meridian/0.1 (yabeyev@unitedrisk.global)"),
   CACHE_TTL_WEATHER_H: z.coerce.number().positive().default(4),
   CACHE_TTL_GEOCODE_D: z.coerce.number().positive().default(30),
@@ -26,6 +29,9 @@ export type Config = {
   overpassBase: string;
   osrmBase: string;
   wikiBase: string;
+  openMeteoForecastBase: string;
+  openMeteoArchiveBase: string;
+  climatologyYears: number;
   userAgent: string;
   cacheTtl: { weatherHours: number; geocodeDays: number };
   httpTimeoutMs: number;
@@ -50,6 +56,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     overpassBase: e.OVERPASS_BASE,
     osrmBase: e.OSRM_BASE,
     wikiBase: e.WIKI_BASE,
+    openMeteoForecastBase: e.OPEN_METEO_FORECAST_BASE,
+    openMeteoArchiveBase: e.OPEN_METEO_ARCHIVE_BASE,
+    climatologyYears: e.CLIMATOLOGY_YEARS,
     userAgent: e.APP_USER_AGENT,
     cacheTtl: { weatherHours: e.CACHE_TTL_WEATHER_H, geocodeDays: e.CACHE_TTL_GEOCODE_D },
     httpTimeoutMs: e.HTTP_TIMEOUT_MS,

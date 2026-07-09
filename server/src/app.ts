@@ -2,6 +2,7 @@ import express from "express";
 import { requestId } from "./middleware/requestId.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { createTripsRouter } from "./routes/trips.routes.js";
+import { createWeatherRouter } from "./routes/weather.routes.js";
 import { db } from "./db/kysely.js";
 
 export const app = express();
@@ -15,5 +16,6 @@ app.get("/api/health", (_req, res) => {
 
 // Feature routers mount here in later PRs.
 app.use("/api/trips", createTripsRouter(db));
+app.use("/api/weather", createWeatherRouter(db));
 
 app.use(errorHandler); // MUST be registered last
