@@ -12,6 +12,7 @@ const envSchema = z.object({
   WIKI_BASE: z.url().default("https://en.wikipedia.org"),
   APP_USER_AGENT: z.string().min(1).default("meridian/0.1 (yabeyev@unitedrisk.global)"),
   CACHE_TTL_WEATHER_H: z.coerce.number().positive().default(4),
+  CACHE_TTL_GEOCODE_D: z.coerce.number().positive().default(30),
   HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 });
 
@@ -26,7 +27,7 @@ export type Config = {
   osrmBase: string;
   wikiBase: string;
   userAgent: string;
-  cacheTtl: { weatherHours: number };
+  cacheTtl: { weatherHours: number; geocodeDays: number };
   httpTimeoutMs: number;
 };
 
@@ -50,7 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     osrmBase: e.OSRM_BASE,
     wikiBase: e.WIKI_BASE,
     userAgent: e.APP_USER_AGENT,
-    cacheTtl: { weatherHours: e.CACHE_TTL_WEATHER_H },
+    cacheTtl: { weatherHours: e.CACHE_TTL_WEATHER_H, geocodeDays: e.CACHE_TTL_GEOCODE_D },
     httpTimeoutMs: e.HTTP_TIMEOUT_MS,
   };
 }

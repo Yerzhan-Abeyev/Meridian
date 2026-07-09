@@ -10,6 +10,7 @@ describe("loadConfig", () => {
     expect(c.ollamaBaseUrl).toBe("http://localhost:11434");
     expect(c.ollamaModel).toBe("qwen2.5:7b-instruct");
     expect(c.cacheTtl.weatherHours).toBe(4);
+    expect(c.cacheTtl.geocodeDays).toBe(30);
     expect(c.httpTimeoutMs).toBe(10_000);
   });
 
@@ -18,11 +19,13 @@ describe("loadConfig", () => {
       PORT: "8080",
       NODE_ENV: "production",
       CACHE_TTL_WEATHER_H: "12",
+      CACHE_TTL_GEOCODE_D: "10",
       HTTP_TIMEOUT_MS: "500",
     });
     expect(c.port).toBe(8080);
     expect(c.nodeEnv).toBe("production");
     expect(c.cacheTtl.weatherHours).toBe(12);
+    expect(c.cacheTtl.geocodeDays).toBe(10);
     expect(c.httpTimeoutMs).toBe(500);
   });
 
