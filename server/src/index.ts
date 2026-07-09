@@ -1,13 +1,12 @@
 import { app } from "./app.js";
 import { db } from "./db/kysely.js";
 import { migrateToLatest } from "./db/migrator.js";
-
-const PORT = Number(process.env.PORT) || 3001;
+import { config } from "./config.js";
 
 async function main(): Promise<void> {
   await migrateToLatest(db);
-  app.listen(PORT, () => {
-    console.log(`Meridian server listening on port ${PORT}`);
+  app.listen(config.port, () => {
+    console.log(`Meridian server listening on port ${config.port}`);
   });
 }
 

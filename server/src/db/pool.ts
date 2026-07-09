@@ -13,9 +13,3 @@ types.setTypeParser(1184, (v) => v); // timestamptz
 export function createPool(connectionString: string): pg.Pool {
   return new Pool({ connectionString });
 }
-
-// Proper zod-parsed, fail-fast config arrives in PR #4. For now read env with the
-// dev default from .env.example.
-export function getDatabaseUrl(): string {
-  return process.env.DATABASE_URL ?? "postgres://app:app@localhost:5433/meridian";
-}
