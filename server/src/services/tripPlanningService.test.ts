@@ -1,19 +1,28 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import type { Kysely } from "kysely";
 import { itinerary, itineraryJsonSchema } from "@meridian/shared";
 import type { Itinerary, Poi, Preferences } from "@meridian/shared";
+import type { Database } from "../db/types.js";
 import { chatJson } from "../integrations/ollama.js";
+import { getRoute } from "../integrations/routing.js";
 import {
   buildPrompt,
   askOllama,
   groundItinerary,
-  toFlatItinerary,
+  profileFor,
+  routeAndAssemble,
 } from "./tripPlanningService.js";
-import type { PromptContext } from "./tripPlanningService.js";
+import type { PromptContext, GroundedItinerary } from "./tripPlanningService.js";
 
-// Mock only the Ollama client — these functions are pure/DB-free, so the tests
-// need no PostGIS container and no live Ollama.
+// Mock only the Ollama client + routing — these functions are pure/DB-free (the
+// db handle is only forwarded to the mocked getRoute), so the tests need no
+// PostGIS container and no live Ollama.
 vi.mock("../integrations/ollama.js", () => ({ chatJson: vi.fn() }));
+vi.mock("../integrations/routing.js", () => ({ getRoute: vi.fn() }));
 const mockedChatJson = vi.mocked(chatJson);
+const mockedGetRoute = vi.mocked(getRoute);
+
+const fakeDb = {} as unknown as Kysely<Database>; // never touched: getRoute is mocked
 
 // ---------- fixtures (known UUIDs so the handle→UUID join is assertable) ----------
 
@@ -79,6 +88,7 @@ const validRaw: Itinerary = {
 
 beforeEach(() => {
   mockedChatJson.mockReset();
+  mockedGetRoute.mockReset();
 });
 
 // ---------- 1. buildPrompt ----------
@@ -282,26 +292,102 @@ describe("groundItinerary", () => {
   });
 });
 
-// ---------- optional helper ----------
+// ---------- routing + assembly (PR #12) ----------
 
-describe("toFlatItinerary", () => {
-  it("projects grounded stops back to the flat shared shape (omitting empty days) and re-validates", () => {
-    const { handleMap } = buildPrompt(candidates, ctx);
-    const raw: Itinerary = {
-      summary: "One real day, one fake day.",
-      days: [
-        { dayNumber: 1, theme: "Real", stops: [stopFor("poi_01", 1), stopFor("poi_03", 2)] },
-        { dayNumber: 2, theme: "Fake", stops: [stopFor("poi_99", 1)] },
+describe("profileFor", () => {
+  it("maps each mobility to the expected OSRM profile", () => {
+    expect(profileFor("walking")).toBe("walking");
+    expect(profileFor("car")).toBe("driving");
+    expect(profileFor("transit")).toBe("driving");
+  });
+});
+
+describe("routeAndAssemble", () => {
+  const groundedStop = (handle: string, order: number, poi: Poi) => ({
+    handle,
+    order,
+    arrivalHint: "morning",
+    why: "A famous, well-reviewed place.",
+    poi,
+  });
+
+  const groundedFixture: GroundedItinerary = {
+    summary: "Art then food.",
+    days: [
+      {
+        dayNumber: 1,
+        theme: "Art",
+        stops: [groundedStop("poi_01", 1, louvre), groundedStop("poi_02", 2, orsay)],
+        empty: false,
+      },
+      { dayNumber: 2, theme: "Food", stops: [groundedStop("poi_03", 1, bistro)], empty: false },
+    ],
+    droppedHandles: [],
+    warnings: ["day 3 has no grounded stops"],
+  };
+
+  const routeFixture = {
+    distanceMeters: 1234.5,
+    durationSeconds: 678.9,
+    geometry: {
+      type: "LineString" as const,
+      coordinates: [
+        [louvre.lng, louvre.lat] as [number, number],
+        [orsay.lng, orsay.lat] as [number, number],
       ],
-    };
+    },
+  };
 
-    const flat = toFlatItinerary(groundItinerary(raw, handleMap));
+  it("resolves stops to real POI facts and routes ≥2-stop days (1-stop days get route: null)", async () => {
+    mockedGetRoute.mockResolvedValue(routeFixture);
 
-    expect(flat.days).toHaveLength(1); // the empty day is unrepresentable in the flat contract
-    expect(flat.days[0]?.stops).toEqual([
-      { handle: "poi_01", order: 1, arrivalHint: "morning", why: "A famous, well-reviewed place." },
-      { handle: "poi_03", order: 2, arrivalHint: "morning", why: "A famous, well-reviewed place." },
+    const final = await routeAndAssemble(fakeDb, groundedFixture, "walking");
+
+    // The handle→POI join carried into the snapshot.
+    expect(final.days[0]?.stops.map((s) => s.poiId)).toEqual([louvre.id, orsay.id]);
+    expect(final.days[0]?.stops[0]).toMatchObject({
+      name: louvre.name,
+      category: louvre.category,
+      lat: louvre.lat,
+      lng: louvre.lng,
+      address: louvre.address,
+      order: 1,
+      arrivalHint: "morning",
+    });
+    expect(final.days[1]?.stops[0]?.poiId).toBe(bistro.id);
+
+    // Routing: only the 2-stop day is routed, with the right points + profile.
+    expect(final.days[0]?.route).toEqual({
+      geometry: routeFixture.geometry,
+      distanceMeters: 1234.5,
+      durationSeconds: 678.9,
+    });
+    expect(final.days[1]?.route).toBeNull();
+    expect(mockedGetRoute).toHaveBeenCalledTimes(1);
+    expect(mockedGetRoute).toHaveBeenCalledWith(
+      fakeDb,
+      [
+        { lat: louvre.lat, lng: louvre.lng },
+        { lat: orsay.lat, lng: orsay.lng },
+      ],
+      "walking",
+    );
+
+    // Grounded warnings carried through; no routing warnings added.
+    expect(final.warnings).toEqual(["day 3 has no grounded stops"]);
+  });
+
+  it("a routing failure is non-fatal: route null + warning, other days unaffected", async () => {
+    mockedGetRoute.mockRejectedValue(new Error("OSRM down"));
+
+    const final = await routeAndAssemble(fakeDb, groundedFixture, "car");
+
+    expect(final.days[0]?.route).toBeNull();
+    expect(final.days[0]?.stops).toHaveLength(2); // stops survive a routing miss
+    expect(final.days[1]?.route).toBeNull(); // 1-stop day: never routed
+    expect(final.warnings).toEqual([
+      "day 3 has no grounded stops", // grounded warnings first
+      expect.stringContaining("day 1: routing failed"),
     ]);
-    expect(itinerary.safeParse(flat).success).toBe(true); // conforms to the shared contract
   });
 });

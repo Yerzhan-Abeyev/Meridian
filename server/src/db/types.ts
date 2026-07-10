@@ -1,5 +1,5 @@
 import type { Generated, JSONColumnType } from "kysely";
-import type { BBox, Preferences, Itinerary } from "@meridian/shared";
+import type { BBox, Preferences, FinalItinerary } from "@meridian/shared";
 
 export type TripStatus = "draft" | "planning" | "ready" | "error";
 
@@ -14,7 +14,7 @@ export interface TripsTable {
   end_date: string;
   preferences: JSONColumnType<Preferences>;
   status: TripStatus;
-  itinerary: JSONColumnType<Itinerary> | null; // grounded snapshot; null until 'ready'
+  itinerary: JSONColumnType<FinalItinerary> | null; // resolved+routed snapshot; null until 'ready'
   error_detail: string | null;
   created_at: Generated<string>;
   updated_at: Generated<string>;

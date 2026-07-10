@@ -1,13 +1,33 @@
+import type { Kysely } from "kysely";
 import { itinerary, itineraryJsonSchema } from "@meridian/shared";
-import type { Itinerary, Poi, Preferences, Stop } from "@meridian/shared";
+import type {
+  Itinerary,
+  Poi,
+  Preferences,
+  Stop,
+  Trip,
+  FinalItinerary,
+  FinalDay,
+  FinalStop,
+  RouteSummary,
+} from "@meridian/shared";
+import type { Database } from "../db/types.js";
 import { chatJson } from "../integrations/ollama.js";
 import type { OllamaChatMessage } from "../integrations/ollama.js";
+import { resolveDestination } from "../integrations/geocode.js";
+import { getWeatherOutlook } from "../integrations/weather.js";
+import { getPoiCandidates } from "../integrations/pois.js";
+import { getRoute } from "../integrations/routing.js";
+import { getTrip, markPlanning, saveTripResult, saveTripError } from "./tripService.js";
+import { ApiError } from "../lib/errors.js";
 
 // The anti-hallucination core: buildPrompt → askOllama → groundItinerary.
-// All three are stateless and DB-free; PR #12 composes them into the planning
-// pipeline. The model only ever sees opaque handles ("poi_01") + name/category/
-// address — never UUIDs or coordinates — and groundItinerary guarantees that no
-// stop the model invented survives: place facts come only from our data.
+// All three are stateless and DB-free. The model only ever sees opaque handles
+// ("poi_01") + name/category/address — never UUIDs or coordinates — and
+// groundItinerary guarantees that no stop the model invented survives: place
+// facts come only from our data. planTrip (PR #12) composes them with the
+// geocode/weather/POI/routing integrations into the synchronous pipeline
+// resolve → weather → pois → prompt → ollama → ground → route → snapshot.
 
 const HANDLE_PAD = 2; // candidate cap is 40, so 2 digits: poi_01 … poi_40
 
@@ -215,26 +235,151 @@ export function groundItinerary(raw: Itinerary, handleMap: Map<string, Poi>): Gr
   return { summary: raw.summary, days, droppedHandles, warnings };
 }
 
+// ---------- routing + assembly (PR #12) ----------
+
+// The public OSRM demo (router.project-osrm.org) only serves the driving
+// backend, so non-driving profiles may yield `route: null` (acceptable,
+// non-fatal); a self-hosted multi-profile OSRM at config.osrmBase enables
+// the rest.
+export function profileFor(mobility: Preferences["mobility"]): string {
+  switch (mobility) {
+    case "walking":
+      return "walking";
+    case "car":
+    case "transit":
+      return "driving";
+  }
+}
+
 /**
- * Project a grounded itinerary back to the flat shared `itinerary` shape (the
- * v1 trip snapshot). Empty days are omitted — the shared contract requires at
- * least one stop per day, so an empty day is unrepresentable there; PR #12
- * should repair/present empty days BEFORE flattening if it wants them kept.
+ * Resolve a grounded itinerary into the shared `finalItinerary` snapshot shape:
+ * each stop carries the real POI facts (poiId/name/coords), each ≥2-stop day
+ * gets an OSRM route through its stops in order. Routing is a per-day
+ * enhancement — a routing failure sets `route: null` + a warning, never throws.
+ * Grounded warnings are carried through ahead of routing warnings.
  */
-export function toFlatItinerary(g: GroundedItinerary): Itinerary {
+export async function routeAndAssemble(
+  db: Kysely<Database>,
+  grounded: GroundedItinerary,
+  mobility: Preferences["mobility"],
+): Promise<FinalItinerary> {
+  const profile = profileFor(mobility);
+  const routeWarnings: string[] = [];
+
+  const days: FinalDay[] = [];
+  for (const day of grounded.days) {
+    const stops: FinalStop[] = day.stops.map((s) => ({
+      poiId: s.poi.id,
+      name: s.poi.name,
+      category: s.poi.category,
+      lat: s.poi.lat,
+      lng: s.poi.lng,
+      address: s.poi.address,
+      order: s.order,
+      arrivalHint: s.arrivalHint,
+      why: s.why,
+    }));
+
+    let route: RouteSummary | null = null; // stays null for 0–1 stop days
+    if (stops.length >= 2) {
+      try {
+        const r = await getRoute(
+          db,
+          stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+          profile,
+        );
+        route = {
+          geometry: r.geometry,
+          distanceMeters: r.distanceMeters,
+          durationSeconds: r.durationSeconds,
+        };
+      } catch (err) {
+        routeWarnings.push(
+          `day ${day.dayNumber}: routing failed — ${err instanceof ApiError ? err.code : "unexpected error"}`,
+        );
+      }
+    }
+    days.push({ dayNumber: day.dayNumber, theme: day.theme, stops, route });
+  }
+
   return {
-    summary: g.summary,
-    days: g.days
-      .filter((d) => !d.empty)
-      .map((d) => ({
-        dayNumber: d.dayNumber,
-        theme: d.theme,
-        stops: d.stops.map(({ handle, order, arrivalHint, why }) => ({
-          handle,
-          order,
-          arrivalHint,
-          why,
-        })),
-      })),
+    summary: grounded.summary,
+    days,
+    warnings: [...grounded.warnings, ...routeWarnings],
   };
+}
+
+// ---------- the synchronous planning pipeline (PR #12) ----------
+
+/**
+ * Run the full pipeline for a trip and persist the outcome. Synchronous on
+ * purpose (PR #13 wraps it in an async job). Failure policy: an unknown trip
+ * is the ONLY error that escapes (404); every stage failure after markPlanning
+ * is caught, stored as status:'error' + errorDetail, and returned as the trip —
+ * a pipeline failure must never become a 500. Weather is a best-effort cache
+ * pre-warm (the client reads GET /api/weather separately); routing is per-day
+ * best-effort inside routeAndAssemble.
+ */
+export async function planTrip(db: Kysely<Database>, tripId: string): Promise<Trip> {
+  const trip = await getTrip(db, tripId);
+  if (!trip) throw new ApiError(404, "NOT_FOUND", "Trip not found");
+
+  await markPlanning(db, tripId);
+
+  try {
+    // resolve (fatal)
+    const geo = await resolveDestination(db, trip.destination);
+
+    // weather (non-fatal pre-warm; not stored on the trip)
+    try {
+      await getWeatherOutlook(db, {
+        latitude: geo.center.lat,
+        longitude: geo.center.lng,
+        startDate: trip.startDate,
+        endDate: trip.endDate,
+      });
+    } catch (err) {
+      console.warn(`weather pre-warm failed for trip ${tripId}:`, err);
+    }
+
+    // pois (fatal)
+    const candidates = await getPoiCandidates(db, {
+      bbox: geo.bbox,
+      center: geo.center,
+      interests: trip.preferences.interests,
+    });
+    if (candidates.length === 0) {
+      throw new ApiError(422, "PLAN_NO_POIS", "No points of interest found for this destination");
+    }
+
+    // prompt + generate + ground (fatal)
+    const { messages, handleMap } = buildPrompt(candidates, {
+      displayName: geo.displayName,
+      startDate: trip.startDate,
+      endDate: trip.endDate,
+      preferences: trip.preferences,
+    });
+    const raw = await askOllama(messages);
+    const grounded = groundItinerary(raw, handleMap);
+    if (grounded.days.reduce((n, d) => n + d.stops.length, 0) === 0) {
+      throw new ApiError(422, "PLAN_EMPTY", "Generation produced no usable stops");
+    }
+
+    // route + assemble (per-day best-effort), then snapshot
+    const final = await routeAndAssemble(db, grounded, trip.preferences.mobility);
+    return await saveTripResult(db, tripId, {
+      displayName: geo.displayName,
+      center: geo.center,
+      bbox: geo.bbox,
+      itinerary: final,
+    });
+  } catch (err) {
+    const detail =
+      err instanceof ApiError ? `${err.code}: ${err.message}` : "Unexpected planning error";
+    if (!(err instanceof ApiError)) {
+      console.error(`planning trip ${tripId} failed unexpectedly:`, err);
+    }
+    await saveTripError(db, tripId, detail);
+    return (await getTrip(db, tripId))!; // just written above — cannot be null
+  }
 }

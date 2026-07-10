@@ -1,6 +1,6 @@
 import { sql, type Kysely } from "kysely";
 import type { Database } from "../db/types.js";
-import { lngFrom, latFrom } from "../lib/geo.js";
+import { lngFrom, latFrom, pointFromLngLat } from "../lib/geo.js";
 import { ApiError } from "../lib/errors.js";
 import type {
   Trip,
@@ -9,7 +9,8 @@ import type {
   CreateTripRequest,
   Preferences,
   BBox,
-  Itinerary,
+  LatLng,
+  FinalItinerary,
 } from "@meridian/shared";
 
 // Single-user v1: every row shares this owner. MUST equal the DB default in
@@ -28,7 +29,7 @@ interface TripRow {
   end_date: string;
   preferences: Preferences;
   status: TripStatus;
-  itinerary: Itinerary | null;
+  itinerary: FinalItinerary | null;
   error_detail: string | null;
   created_at: string; // ISO-8601 UTC (via to_char) — NOT the raw pg text
   updated_at: string;
@@ -151,6 +152,56 @@ export async function listTrips(
   const last = page.at(-1);
   const nextCursor = hasMore && last ? encodeCursor(last.id) : undefined;
   return { items, nextCursor };
+}
+
+// ---------- planning-pipeline persistence (PR #12) ----------
+// updated_at is maintained by a DB trigger — never set it here. Every write is
+// scoped to SINGLE_USER_ID like the reads above.
+
+export async function markPlanning(db: Kysely<Database>, id: string): Promise<void> {
+  await db
+    .updateTable("trips")
+    .set({ status: "planning" })
+    .where("id", "=", id)
+    .where("owner_id", "=", SINGLE_USER_ID)
+    .execute();
+}
+
+export async function saveTripResult(
+  db: Kysely<Database>,
+  id: string,
+  data: { displayName: string; center: LatLng; bbox: BBox; itinerary: FinalItinerary },
+): Promise<Trip> {
+  await db
+    .updateTable("trips")
+    .set({
+      status: "ready",
+      display_name: data.displayName,
+      center: pointFromLngLat(data.center.lng, data.center.lat),
+      bbox: JSON.stringify(data.bbox),
+      itinerary: JSON.stringify(data.itinerary),
+      error_detail: null,
+    })
+    .where("id", "=", id)
+    .where("owner_id", "=", SINGLE_USER_ID)
+    .execute();
+
+  const updated = await getTrip(db, id);
+  if (!updated) throw new ApiError(500, "INTERNAL", "Trip vanished while saving plan result");
+  return updated;
+}
+
+export async function saveTripError(
+  db: Kysely<Database>,
+  id: string,
+  detail: string,
+): Promise<void> {
+  await db
+    .updateTable("trips")
+    .set({ status: "error", error_detail: detail }) // itinerary left as-is
+    .where("id", "=", id)
+    .where("owner_id", "=", SINGLE_USER_ID)
+    .execute();
 }
 
 export async function deleteTrip(db: Kysely<Database>, id: string): Promise<boolean> {

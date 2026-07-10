@@ -11,6 +11,13 @@ export const bbox = z.object({
 });
 export type BBox = z.infer<typeof bbox>;
 
+// GeoJSON LineString (mirrors the OSRM route geometry; coordinates in [lng, lat] order).
+export const lineString = z.object({
+  type: z.literal("LineString"),
+  coordinates: z.array(z.tuple([z.number(), z.number()])), // [lng, lat]
+});
+export type LineString = z.infer<typeof lineString>;
+
 export const apiError = z.object({
   error: z.object({
     code: z.string(),

@@ -8,6 +8,10 @@ import {
   createTripRequest,
   trip,
   itinerary,
+  lineString,
+  routeSummary,
+  finalStop,
+  finalItinerary,
   weatherOutlook,
   poi,
   placeDetails,
@@ -112,6 +116,7 @@ describe("trip.schema", () => {
       endDate: "2026-09-24",
       preferences: validPreferences,
       status: "ready",
+      // The snapshot is the resolved + routed finalItinerary (PR #12).
       itinerary: {
         summary: "A short trip.",
         days: [
@@ -120,14 +125,21 @@ describe("trip.schema", () => {
             theme: "Old town",
             stops: [
               {
-                handle: "poi_07",
+                poiId: "123e4567-e89b-12d3-a456-426614174001",
+                name: "Louvre",
+                category: "museum",
+                lat: 48.86,
+                lng: 2.34,
+                address: "Rue de Rivoli",
                 order: 1,
                 arrivalHint: "morning",
                 why: "Iconic landmark.",
               },
             ],
+            route: null,
           },
         ],
+        warnings: [],
       },
       errorDetail: null,
       createdAt: "2026-07-08T12:00:00Z",
@@ -191,6 +203,70 @@ describe("itinerary.schema", () => {
         days: [{ dayNumber: 1, theme: "t", stops: [] }],
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("finalItinerary (resolved + routed snapshot)", () => {
+  const validFinalStop = {
+    poiId: "123e4567-e89b-12d3-a456-426614174001",
+    name: "Louvre",
+    category: "museum",
+    lat: 48.8606,
+    lng: 2.3376,
+    address: "Rue de Rivoli",
+    order: 1,
+    arrivalHint: "morning",
+    why: "Iconic landmark.",
+  };
+  const validRoute = {
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [2.3376, 48.8606],
+        [2.3266, 48.86],
+      ],
+    },
+    distanceMeters: 1234.5,
+    durationSeconds: 900,
+  };
+  const validFinal = {
+    summary: "One routed day.",
+    days: [
+      {
+        dayNumber: 1,
+        theme: "Art",
+        stops: [validFinalStop, { ...validFinalStop, poiId: "123e4567-e89b-12d3-a456-426614174002", order: 2 }],
+        route: validRoute,
+      },
+    ],
+    warnings: ["day 2 has no grounded stops"],
+  };
+
+  it("a resolved + routed sample round-trips", () => {
+    expect(finalItinerary.parse(validFinal)).toEqual(validFinal);
+    expect(lineString.safeParse(validRoute.geometry).success).toBe(true);
+    expect(routeSummary.safeParse(validRoute).success).toBe(true);
+  });
+
+  it("warnings defaults to []; route and address are nullable; stops may be empty", () => {
+    const minimal = {
+      summary: "Free day only.",
+      days: [{ dayNumber: 1, theme: "At leisure", stops: [], route: null }],
+    };
+    expect(finalItinerary.parse(minimal).warnings).toEqual([]);
+    expect(
+      finalStop.safeParse({ ...validFinalStop, address: null }).success,
+    ).toBe(true);
+  });
+
+  it("rejects a finalStop missing poiId (and a non-uuid poiId)", () => {
+    const { poiId: _poiId, ...noPoiId } = validFinalStop;
+    expect(finalStop.safeParse(noPoiId).success).toBe(false);
+    expect(finalStop.safeParse({ ...validFinalStop, poiId: "not-a-uuid" }).success).toBe(false);
+  });
+
+  it("rejects an empty days array", () => {
+    expect(finalItinerary.safeParse({ summary: "x", days: [], warnings: [] }).success).toBe(false);
   });
 });
 

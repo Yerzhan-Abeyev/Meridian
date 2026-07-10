@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { latLng, bbox } from "./common.schema.js";
-import { itinerary } from "./itinerary.schema.js";
+import { finalItinerary } from "./itinerary.schema.js";
 
 export const preferences = z.object({
   travelStyle: z.enum(["relaxed", "balanced", "packed"]),
@@ -51,11 +51,10 @@ export const trip = z.object({
   endDate: z.iso.date(),
   preferences,
   status: tripStatus,
-  // Grounded itinerary snapshot; null until status === "ready".
-  // NOTE: v1 uses the flat `itinerary` shape here. The richer routed/enriched
-  // "FinalItinerary" (real coords, per-day routes, place enrichment) is introduced
-  // in later PRs (#12/#16/#17) when those fields exist — do NOT invent it now.
-  itinerary: itinerary.nullable(),
+  // Stored/served snapshot: the resolved + routed `finalItinerary` (PR #12),
+  // persisted at plan time (generation is non-deterministic and cannot be
+  // re-derived). The flat `itinerary` remains the LLM generation contract only.
+  itinerary: finalItinerary.nullable(),
   errorDetail: z.string().nullable(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
