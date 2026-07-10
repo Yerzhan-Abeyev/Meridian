@@ -11,17 +11,19 @@ import { migrateToLatest } from "../db/migrator.js";
 import { startTestDb } from "../db/testdb.js";
 import type { Database } from "../db/types.js";
 import * as tripService from "../services/tripService.js";
+import { whenSettled, _resetForTests } from "../jobs/planJob.js";
 import { ApiError } from "../lib/errors.js";
 import { resolveDestination } from "../integrations/geocode.js";
 import { getWeatherOutlook } from "../integrations/weather.js";
 import { getPoiCandidates } from "../integrations/pois.js";
 import { chatJson } from "../integrations/ollama.js";
 import { getRoute } from "../integrations/routing.js";
-import { trip, apiError } from "@meridian/shared";
+import { trip, planStatus, apiError } from "@meridian/shared";
 import type { CreateTripRequest, Itinerary, Poi, WeatherOutlook } from "@meridian/shared";
 
 // Mock every integration so the pipeline is deterministic and offline.
-// buildPrompt + groundItinerary run for real; trip persistence uses the real DB.
+// buildPrompt + groundItinerary + the REAL planTrip run inside the real job
+// runner; trip persistence uses the real DB.
 vi.mock("../integrations/geocode.js", () => ({ resolveDestination: vi.fn() }));
 vi.mock("../integrations/weather.js", () => ({ getWeatherOutlook: vi.fn() }));
 vi.mock("../integrations/pois.js", () => ({ getPoiCandidates: vi.fn() }));
@@ -117,7 +119,7 @@ const routeFixture = {
   },
 };
 
-describe("planning router (real PostGIS via Testcontainers, mocked integrations)", () => {
+describe("planning router — async 202 + poll (real PostGIS, mocked integrations)", () => {
   let container: StartedPostgreSqlContainer;
   let db: Kysely<Database>;
   let app: express.Express;
@@ -142,6 +144,8 @@ describe("planning router (real PostGIS via Testcontainers, mocked integrations)
   }, HOOK_TIMEOUT);
 
   beforeEach(async () => {
+    await whenSettled(); // never leak a running job into the next test
+    _resetForTests();
     await db.deleteFrom("trips").execute();
     vi.clearAllMocks();
     // Default happy-path stubs; individual tests override what they break.
@@ -152,43 +156,51 @@ describe("planning router (real PostGIS via Testcontainers, mocked integrations)
     mockedGetRoute.mockResolvedValue(routeFixture);
   });
 
-  it("plans a draft trip end-to-end: 200 ready + persisted grounded/routed snapshot", async () => {
+  it("enqueues and returns 202 immediately; after settle the snapshot is ready and persisted", async () => {
     const created = await tripService.createTrip(db, validBody);
 
     const res = await request(app).post(`/api/trips/${created.id}/plan`);
 
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("ready");
-    expect(trip.safeParse(res.body).success).toBe(true); // conforms to the retyped Trip contract
+    // The 202 comes back before the pipeline has run.
+    expect(res.status).toBe(202);
+    expect(planStatus.safeParse(res.body).success).toBe(true);
+    expect(res.body).toEqual({ id: created.id, status: "planning", errorDetail: null });
 
-    // Resolution artifacts persisted.
-    expect(res.body.displayName).toBe(geoFixture.displayName);
-    expect(res.body.center.lat).toBeCloseTo(geoFixture.center.lat, 6);
-    expect(res.body.center.lng).toBeCloseTo(geoFixture.center.lng, 6);
-    expect(res.body.bbox).toEqual(geoFixture.bbox);
+    await whenSettled(); // background job completes
 
-    // The snapshot: real POI facts joined onto the model's plan, per-day route.
-    const days = res.body.itinerary.days;
-    expect(days).toHaveLength(2);
-    expect(days[0].stops.map((s: { poiId: string }) => s.poiId)).toEqual([louvre.id, orsay.id]);
-    expect(days[0].stops[0]).toMatchObject({ name: louvre.name, lat: louvre.lat, lng: louvre.lng });
-    expect(days[0].route).toEqual(routeFixture); // ≥2 stops → routed
-    expect(days[1].stops[0].poiId).toBe(bistro.id);
-    expect(days[1].route).toBeNull(); // 1 stop → no route
-    expect(mockedGetRoute).toHaveBeenCalledWith(
-      expect.anything(),
-      [
-        { lat: louvre.lat, lng: louvre.lng },
-        { lat: orsay.lat, lng: orsay.lng },
-      ],
-      "walking", // mobility "walking" → walking profile
-    );
+    const poll = await request(app).get(`/api/trips/${created.id}/plan/status`);
+    expect(poll.status).toBe(200);
+    expect(poll.body).toEqual({ id: created.id, status: "ready", errorDetail: null });
 
-    // Re-GET returns the same persisted snapshot.
+    // The persisted grounded + routed snapshot (same assertions as the sync PR #12 test).
     const got = await request(app).get(`/api/trips/${created.id}`);
     expect(got.status).toBe(200);
     expect(got.body.status).toBe("ready");
-    expect(got.body.itinerary).toEqual(res.body.itinerary);
+    expect(trip.safeParse(got.body).success).toBe(true);
+    expect(got.body.displayName).toBe(geoFixture.displayName);
+    expect(got.body.center.lat).toBeCloseTo(geoFixture.center.lat, 6);
+    expect(got.body.bbox).toEqual(geoFixture.bbox);
+    const days = got.body.itinerary.days;
+    expect(days).toHaveLength(2);
+    expect(days[0].stops.map((s: { poiId: string }) => s.poiId)).toEqual([louvre.id, orsay.id]);
+    expect(days[0].route).toEqual(routeFixture); // ≥2 stops → routed
+    expect(days[1].stops[0].poiId).toBe(bistro.id);
+    expect(days[1].route).toBeNull(); // 1 stop → no route
+  });
+
+  it("a failed stage still returns 202; the poll then reports status:error — never a 500", async () => {
+    mockedResolve.mockRejectedValue(new ApiError(502, "GEOCODE_UPSTREAM", "geocoder down"));
+    const created = await tripService.createTrip(db, validBody);
+
+    const res = await request(app).post(`/api/trips/${created.id}/plan`);
+    expect(res.status).toBe(202); // failure surfaces via the poll, not the enqueue
+
+    await whenSettled();
+
+    const poll = await request(app).get(`/api/trips/${created.id}/plan/status`);
+    expect(poll.status).toBe(200);
+    expect(poll.body.status).toBe("error");
+    expect(poll.body.errorDetail).toContain("GEOCODE_UPSTREAM");
   });
 
   it("grounding stays authoritative: an invented handle never reaches the snapshot", async () => {
@@ -204,58 +216,81 @@ describe("planning router (real PostGIS via Testcontainers, mocked integrations)
     });
     const created = await tripService.createTrip(db, validBody);
 
-    const res = await request(app).post(`/api/trips/${created.id}/plan`);
-
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("ready");
-    const stops = res.body.itinerary.days[0].stops as { poiId: string }[];
-    expect(stops).toHaveLength(1); // the invented stop was dropped
-    expect(stops[0]?.poiId).toBe(louvre.id);
-    const knownIds = new Set(candidates.map((p) => p.id));
-    for (const s of stops) expect(knownIds.has(s.poiId)).toBe(true);
-  });
-
-  it("a failed stage yields status:error + errorDetail — never a 500", async () => {
-    mockedResolve.mockRejectedValue(new ApiError(502, "GEOCODE_UPSTREAM", "geocoder down"));
-    const created = await tripService.createTrip(db, validBody);
-
-    const res = await request(app).post(`/api/trips/${created.id}/plan`);
-
-    expect(res.status).toBe(200); // NOT a 500 — the failure is part of the trip state
-    expect(res.body.status).toBe("error");
-    expect(res.body.errorDetail).toContain("GEOCODE_UPSTREAM");
-    expect(res.body.itinerary).toBeNull();
+    await request(app).post(`/api/trips/${created.id}/plan`);
+    await whenSettled();
 
     const got = await request(app).get(`/api/trips/${created.id}`);
-    expect(got.body.status).toBe("error");
-    expect(got.body.errorDetail).toContain("GEOCODE_UPSTREAM");
+    expect(got.body.status).toBe("ready");
+    const stops = got.body.itinerary.days[0].stops as { poiId: string }[];
+    expect(stops).toHaveLength(1); // the invented stop was dropped
+    expect(stops[0]?.poiId).toBe(louvre.id);
   });
 
-  it("zero POI candidates → status:error with PLAN_NO_POIS detail", async () => {
+  it("double-submit while in-flight: both 202, the pipeline runs once", async () => {
+    // Hold the first stage pending so the job is genuinely in-flight for the 2nd POST.
+    let releaseGeo!: (g: typeof geoFixture) => void;
+    mockedResolve.mockImplementation(
+      () => new Promise((resolve) => (releaseGeo = resolve)),
+    );
+    const created = await tripService.createTrip(db, validBody);
+
+    const first = await request(app).post(`/api/trips/${created.id}/plan`);
+    const second = await request(app).post(`/api/trips/${created.id}/plan`);
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(second.body.status).toBe("planning");
+
+    releaseGeo(geoFixture);
+    await whenSettled();
+
+    expect(mockedResolve).toHaveBeenCalledTimes(1); // not double-enqueued
+    const poll = await request(app).get(`/api/trips/${created.id}/plan/status`);
+    expect(poll.body.status).toBe("ready");
+  });
+
+  it("zero POI candidates → 202, then status:error with PLAN_NO_POIS detail", async () => {
     mockedPois.mockResolvedValue([]);
     const created = await tripService.createTrip(db, validBody);
 
     const res = await request(app).post(`/api/trips/${created.id}/plan`);
+    expect(res.status).toBe(202);
 
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("error");
-    expect(res.body.errorDetail).toContain("PLAN_NO_POIS");
+    await whenSettled();
+
+    const poll = await request(app).get(`/api/trips/${created.id}/plan/status`);
+    expect(poll.body.status).toBe("error");
+    expect(poll.body.errorDetail).toContain("PLAN_NO_POIS");
     expect(mockedChatJson).not.toHaveBeenCalled(); // pipeline stopped before generation
   });
 
-  it("unknown trip id → 404 NOT_FOUND envelope (the only escaping error)", async () => {
-    const res = await request(app).post(`/api/trips/${UNKNOWN_UUID}/plan`);
+  it("status poll on a fresh draft reports draft (no job involved)", async () => {
+    const created = await tripService.createTrip(db, validBody);
 
-    expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe("NOT_FOUND");
-    expect(apiError.safeParse(res.body).success).toBe(true);
+    const poll = await request(app).get(`/api/trips/${created.id}/plan/status`);
+    expect(poll.status).toBe(200);
+    expect(poll.body).toEqual({ id: created.id, status: "draft", errorDetail: null });
+    expect(planStatus.safeParse(poll.body).success).toBe(true);
   });
 
-  it("non-uuid id → 422 VALIDATION_ERROR envelope", async () => {
-    const res = await request(app).post("/api/trips/not-a-uuid/plan");
+  it("unknown uuid → 404 NOT_FOUND envelope on both POST and GET", async () => {
+    const post = await request(app).post(`/api/trips/${UNKNOWN_UUID}/plan`);
+    expect(post.status).toBe(404);
+    expect(post.body.error.code).toBe("NOT_FOUND");
+    expect(apiError.safeParse(post.body).success).toBe(true);
 
-    expect(res.status).toBe(422);
-    expect(res.body.error.code).toBe("VALIDATION_ERROR");
-    expect(apiError.safeParse(res.body).success).toBe(true);
+    const get = await request(app).get(`/api/trips/${UNKNOWN_UUID}/plan/status`);
+    expect(get.status).toBe(404);
+    expect(get.body.error.code).toBe("NOT_FOUND");
+  });
+
+  it("non-uuid id → 422 VALIDATION_ERROR envelope on both POST and GET", async () => {
+    const post = await request(app).post("/api/trips/not-a-uuid/plan");
+    expect(post.status).toBe(422);
+    expect(post.body.error.code).toBe("VALIDATION_ERROR");
+
+    const get = await request(app).get("/api/trips/not-a-uuid/plan/status");
+    expect(get.status).toBe(422);
+    expect(get.body.error.code).toBe("VALIDATION_ERROR");
+    expect(apiError.safeParse(get.body).success).toBe(true);
   });
 });

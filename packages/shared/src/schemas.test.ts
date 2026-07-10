@@ -7,6 +7,7 @@ import {
   preferences,
   createTripRequest,
   trip,
+  planStatus,
   itinerary,
   lineString,
   routeSummary,
@@ -147,6 +148,21 @@ describe("trip.schema", () => {
     };
     expect(trip.parse(validTrip)).toEqual(validTrip);
     expect(trip.safeParse({ ...validTrip, id: "not-a-uuid" }).success).toBe(false);
+  });
+
+  it("planStatus: valid parses (errorDetail nullable); bad status rejected", () => {
+    const ok = {
+      id: "123e4567-e89b-12d3-a456-426614174000",
+      status: "planning",
+      errorDetail: null,
+    };
+    expect(planStatus.parse(ok)).toEqual(ok);
+    expect(
+      planStatus.safeParse({ ...ok, status: "error", errorDetail: "PLAN_NO_POIS: none found" })
+        .success,
+    ).toBe(true);
+    expect(planStatus.safeParse({ ...ok, status: "cooking" }).success).toBe(false);
+    expect(planStatus.safeParse({ ...ok, id: "not-a-uuid" }).success).toBe(false);
   });
 
   it("trip: nullable fields accept null (itinerary null until ready)", () => {

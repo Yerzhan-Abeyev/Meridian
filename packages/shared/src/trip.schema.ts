@@ -41,6 +41,14 @@ export type CreateTripRequest = z.infer<typeof createTripRequest>;
 export const tripStatus = z.enum(["draft", "planning", "ready", "error"]);
 export type TripStatus = z.infer<typeof tripStatus>;
 
+// Lightweight lifecycle view returned by enqueue (202) and the status poll (PR #13).
+export const planStatus = z.object({
+  id: z.uuid(),
+  status: tripStatus,
+  errorDetail: z.string().nullable(),
+});
+export type PlanStatus = z.infer<typeof planStatus>;
+
 export const trip = z.object({
   id: z.uuid(),
   destination: z.string(),
