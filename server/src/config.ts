@@ -6,6 +6,9 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1).default("postgres://app:app@localhost:5433/meridian"),
   OLLAMA_BASE_URL: z.url().default("http://localhost:11434"),
   OLLAMA_MODEL: z.string().min(1).default("qwen2.5:7b-instruct"),
+  OLLAMA_TIMEOUT_MS: z.coerce.number().int().positive().default(120_000),
+  OLLAMA_PULL_TIMEOUT_MS: z.coerce.number().int().positive().default(1_800_000),
+  OLLAMA_KEEP_ALIVE: z.string().min(1).default("5m"),
   NOMINATIM_BASE: z.url().default("https://nominatim.openstreetmap.org"),
   OVERPASS_BASE: z.url().default("https://overpass-api.de/api/interpreter"),
   OSRM_BASE: z.url().default("https://router.project-osrm.org"),
@@ -27,6 +30,9 @@ export type Config = {
   databaseUrl: string;
   ollamaBaseUrl: string;
   ollamaModel: string;
+  ollamaTimeoutMs: number;
+  ollamaPullTimeoutMs: number;
+  ollamaKeepAlive: string;
   nominatimBase: string;
   overpassBase: string;
   osrmBase: string;
@@ -54,6 +60,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databaseUrl: e.DATABASE_URL,
     ollamaBaseUrl: e.OLLAMA_BASE_URL,
     ollamaModel: e.OLLAMA_MODEL,
+    ollamaTimeoutMs: e.OLLAMA_TIMEOUT_MS,
+    ollamaPullTimeoutMs: e.OLLAMA_PULL_TIMEOUT_MS,
+    ollamaKeepAlive: e.OLLAMA_KEEP_ALIVE,
     nominatimBase: e.NOMINATIM_BASE,
     overpassBase: e.OVERPASS_BASE,
     osrmBase: e.OSRM_BASE,
